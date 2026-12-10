@@ -171,6 +171,9 @@ class HummingExperts:
         shapes: `(N, K)` of each projection.
         nvfp4: NVFP4 (else MXFP8) weights.
         input_schema: Quantized input contract, or None for BF16 activations.
+        convert_symmetric_integer: Let Humming re-encode symmetric integer
+            weights as sign-magnitude when no weight is the most negative
+            code. The choice, and so the configs, depend on the values.
 
     """
 
@@ -180,6 +183,7 @@ class HummingExperts:
         shapes: tuple[tuple[int, int], tuple[int, int]],
         nvfp4: bool,
         input_schema: "HummingInputSchema | None" = None,
+        convert_symmetric_integer: bool = True,
     ) -> None:
         from vllm.utils.humming import (
             BaseWeightSchema,
@@ -215,6 +219,7 @@ class HummingExperts:
                 shape_k_stacks=[k],
                 param_dtype=torch.bfloat16,
                 num_experts=num_experts,
+                convert_symmetric_integer=convert_symmetric_integer,
             )
             config, tensors = prepare_and_transform_humming_tensors(
                 tensors=tensors,

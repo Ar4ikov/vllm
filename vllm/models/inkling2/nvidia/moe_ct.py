@@ -32,6 +32,7 @@ from vllm.distributed import (
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
 )
+from vllm.model_executor.utils import refill_derived, replace_parameter
 
 from .ops.moe import combine, combine_push
 from .ops.moe_sm90 import HummingExperts
@@ -333,17 +334,53 @@ class Inkling2CTExperts(nn.Module):
             )
             for name in ("w13", "w2")
         }
-        self.humming = HummingExperts(
+        # Humming stores symmetric integer weights as sign-magnitude only if
+        # no weight is the most negative code, so new weights could change
+        # the encoding. A reload keeps the startup one, whose kernels CUDA
+        # graphs captured: unsigned codes mean the conversion was off.
+        convert = self.humming is None or all(
+            config.b_dtype.is_signed for config in self.humming.configs.values()
+        )
+        humming = HummingExperts(
             weights,
             self.shapes,
             nvfp4=False,
             input_schema=self.scheme.humming_input_schema(),
+            convert_symmetric_integer=convert,
         )
-        # The Humming copies replace the checkpoint layout.
-        for name in ("w13", "w2"):
-            for _, checkpoint_key in self.tensor_names:
-                param = getattr(self, f"{name}_{checkpoint_key}")
-                param.data = param.data.new_empty((0,))
+        if self.humming is not None and humming.configs != self.humming.configs:
+            raise RuntimeError(
+                "Inkling2 compressed-tensors experts: the new weights need a "
+                "different Humming weight encoding than the one chosen at "
+                "startup (they use the most negative integer code, which the "
+                "startup weights did not); restart to load them"
+            )
+        # Humming tensors live in the checkpoint parameters' storage or are
+        # refilled in place, so a direct reload keeps the addresses CUDA
+        # graphs captured (as `moe.Inkling2Experts` does).
+        checkpoint_keys = dict(self.tensor_names)
+        params = {
+            "weight": checkpoint_keys[self.weight_schema.weight_key],
+            "weight_scale": "weight_scale",
+            "zero_point": "weight_zero_point",
+        }
+        # A Humming tensor may still view a checkpoint parameter (a dtype view
+        # or a no-op conversion); copy it before any storage is overwritten.
+        storages = {p.untyped_storage().data_ptr() for p in self.parameters()}
+        for tensors in humming.tensors.values():
+            for key, tensor in tensors.items():
+                if tensor.untyped_storage().data_ptr() in storages:
+                    tensors[key] = tensor.clone()
+        for name, tensors in humming.tensors.items():
+            for key, tensor in tensors.items():
+                attr = f"{name}_{params.get(key, key)}"
+                if attr in self._parameters:
+                    replace_parameter(self, attr, tensor)
+                    tensors[key] = getattr(self, attr).data
+                else:
+                    tensors[key] = refill_derived(self, f"_humming_{attr}", tensor)
+        humming.locks = refill_derived(self, "_humming_locks", humming.locks)
+        self.humming = humming
 
     def forward(
         self,

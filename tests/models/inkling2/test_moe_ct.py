@@ -448,3 +448,166 @@ def test_ct_moe_layer_matches_reference(monkeypatch, dist_init, name: str, token
     scale = ref.abs().max().item()
     assert scale > 0.1
     torch.testing.assert_close(out, ref, atol=1e-2 * scale, rtol=2e-2)
+
+
+@requires_humming
+@pytest.mark.parametrize("name", list(SCHEMES))
+def test_ct_experts_reload_in_place(dist_init, name: str):
+    """A direct reload of the compressed-tensors experts keeps every tensor
+    Humming reads at its address and matches a fresh load of the new
+    weights."""
+    from vllm.model_executor.model_loader.reload.direct import (
+        begin_direct_reload,
+        record_checkpoint_layout,
+    )
+    from vllm.models.inkling2.nvidia.moe import Inkling2MoE
+
+    tensors_a, _, _ = _random_experts(name, "cuda")
+    # The new weights: every expert takes the next one's tensors.
+    num_experts = MOE_CONFIG.n_routed_experts
+    tensors_b = {
+        (e, proj, key): tensors_a[((e + 1) % num_experts, proj, key)]
+        for e, proj, key in tensors_a
+    }
+
+    def build(tensors):
+        with torch.device("cuda"):
+            moe = Inkling2MoE(MOE_CONFIG, _scheme(name))
+        _load(moe.experts, tensors)
+        return moe
+
+    def kernel_tensors(experts):
+        tensors = [t for ts in experts.humming.tensors.values() for t in ts.values()]
+        return [*tensors, experts.humming.locks]
+
+    moe = build(tensors_a)
+    record_checkpoint_layout(moe)
+    moe.experts.process_weights_after_loading()
+    before = [t.data_ptr() for t in kernel_tensors(moe.experts)]
+    begin_direct_reload(moe)
+    _load(moe.experts, tensors_b)
+    moe.experts.process_weights_after_loading()
+    assert [t.data_ptr() for t in kernel_tensors(moe.experts)] == before
+    fresh = build(tensors_b)
+    fresh.experts.process_weights_after_loading()
+    for reloaded, expected in zip(
+        kernel_tensors(moe.experts), kernel_tensors(fresh.experts), strict=True
+    ):
+        torch.testing.assert_close(reloaded, expected, atol=0, rtol=0)
+
+
+SYMMETRIC_INT = ["W4A16", "W8A16", "W4A8", "W8A8_INT8"]
+
+
+def _int_codes(name: str, tensors, with_min: bool, seed: int):
+    """`tensors` with random weight codes: with the most negative code in
+    every projection, or without it (then Humming can store them as
+    sign-magnitude)."""
+    fmt, args, _ = SCHEMES[name]
+    bits = args["num_bits"]
+    qmax = (1 << (bits - 1)) - 1
+    generator = torch.Generator().manual_seed(seed)
+    inter, hidden = MOE_CONFIG.intermediate_size, MOE_CONFIG.hidden_size
+    shapes = {"gate_proj": (inter, hidden), "up_proj": (inter, hidden)}
+    shapes["down_proj"] = (hidden, inter)
+    out = dict(tensors)
+    for (e, proj, key), t in tensors.items():
+        if key not in ("weight", "weight_packed"):
+            continue
+        q = torch.randint(-qmax, qmax + 1, shapes[proj], generator=generator)
+        if with_min:
+            q[0, 0] = -qmax - 1
+        q = q.to(torch.int8)
+        packed = pack_to_int32(q, bits) if fmt == "pack-quantized" else q
+        out[(e, proj, key)] = packed.to(t.device)
+    return out
+
+
+def _ct_moe(name: str, tensors):
+    from vllm.models.inkling2.nvidia.moe import Inkling2MoE
+
+    with torch.device("cuda"):
+        moe = Inkling2MoE(MOE_CONFIG, _scheme(name))
+    _load(moe.experts, tensors)
+    return moe
+
+
+def _reload(moe, tensors) -> None:
+    from vllm.model_executor.model_loader.reload.direct import begin_direct_reload
+
+    begin_direct_reload(moe)
+    _load(moe.experts, tensors)
+    moe.experts.process_weights_after_loading()
+
+
+@requires_humming
+@pytest.mark.parametrize("name", SYMMETRIC_INT)
+def test_ct_experts_reload_keeps_the_startup_encoding(dist_init, name: str):
+    """Humming picks the encoding of symmetric integer weights from their
+    values. A reload whose weights would get another encoding keeps the
+    startup one, whose kernels CUDA graphs captured."""
+    from vllm.model_executor.model_loader.reload.direct import (
+        record_checkpoint_layout,
+    )
+    from vllm.models.inkling2.nvidia.ops.moe_sm90 import HummingExperts
+
+    tensors, _, _ = _random_experts(name, "cuda")
+    with_min = _int_codes(name, tensors, with_min=True, seed=1)
+    without_min = _int_codes(name, tensors, with_min=False, seed=2)
+
+    moe = _ct_moe(name, with_min)
+    record_checkpoint_layout(moe)
+    moe.experts.process_weights_after_loading()
+    configs = moe.experts.humming.configs
+    before = [
+        t.data_ptr() for ts in moe.experts.humming.tensors.values() for t in ts.values()
+    ]
+    _reload(moe, without_min)
+    assert moe.experts.humming.configs == configs
+    after = [
+        t.data_ptr() for ts in moe.experts.humming.tensors.values() for t in ts.values()
+    ]
+    assert after == before
+
+    # The same encoding as a fresh build that is told to keep it.
+    fresh = _ct_moe(name, without_min).experts
+    weights = {
+        proj: (
+            fresh.weight_schema,
+            {
+                key: getattr(fresh, f"{proj}_{checkpoint_key}").data
+                for key, checkpoint_key in fresh.tensor_names
+            },
+        )
+        for proj in ("w13", "w2")
+    }
+    expected = HummingExperts(
+        weights,
+        fresh.shapes,
+        nvfp4=False,
+        input_schema=fresh.scheme.humming_input_schema(),
+        convert_symmetric_integer=False,
+    )
+    assert expected.configs == configs
+    for proj, tensors_ in expected.tensors.items():
+        for key, tensor in tensors_.items():
+            reloaded = moe.experts.humming.tensors[proj][key]
+            torch.testing.assert_close(reloaded, tensor, atol=0, rtol=0)
+
+
+@requires_humming
+@pytest.mark.parametrize("name", SYMMETRIC_INT)
+def test_ct_experts_reload_refuses_an_encoding_change(dist_init, name: str):
+    """Weights stored as sign-magnitude at startup cannot take the most
+    negative code on a reload: it fails instead of running the captured
+    kernels on another encoding."""
+    from vllm.model_executor.model_loader.reload.direct import (
+        record_checkpoint_layout,
+    )
+
+    tensors, _, _ = _random_experts(name, "cuda")
+    moe = _ct_moe(name, _int_codes(name, tensors, with_min=False, seed=1))
+    record_checkpoint_layout(moe)
+    moe.experts.process_weights_after_loading()
+    with pytest.raises(RuntimeError, match="restart to load them"):
+        _reload(moe, _int_codes(name, tensors, with_min=True, seed=2))
