@@ -160,7 +160,6 @@ from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
 from .gpu.warmup import (
     preserve_serving_state,
-    profile_verify_step,
     run_kv_cache_sizing_warmup,
     warmup_kernels,
 )
@@ -891,9 +890,6 @@ class Worker(WorkerBase):
             set_current_vllm_config(self.vllm_config),
         ):
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
-            profile_verify_step(
-                self.model_runner, randomize_inputs=self.randomize_dummy_inputs
-            )
             self._reserve_dbo_workspaces()
 
         # Profile CUDA graph memory if graphs will be captured. The runner

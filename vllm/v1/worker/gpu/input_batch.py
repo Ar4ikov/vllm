@@ -265,6 +265,27 @@ class InputBatch:
         )
 
 
+def set_dummy_drafts(input_batch: InputBatch) -> None:
+    """Make each dummy request's tokens a sampled token and its drafts, which all
+    produce logits."""
+    num_reqs = input_batch.num_reqs
+    num_tokens = input_batch.num_tokens
+    cu_num_logits = input_batch.query_start_loc[: num_reqs + 1]
+    logits_indices = torch.arange(num_tokens, device=cu_num_logits.device)
+    # A dummy request's idx_mapping is its batch row.
+    row = input_batch.idx_mapping.repeat_interleave(
+        input_batch.seq_lens[:num_reqs], output_size=num_tokens
+    )
+
+    input_batch.num_draft_tokens = num_tokens - num_reqs
+    input_batch.num_draft_tokens_per_req = input_batch.num_scheduled_tokens - 1
+    input_batch.cu_num_logits = cu_num_logits
+    input_batch.cu_num_logits_np = input_batch.query_start_loc_np[: num_reqs + 1]
+    input_batch.expanded_idx_mapping = row
+    input_batch.expanded_local_pos = (logits_indices - cu_num_logits[row]).int()
+    input_batch.logits_indices = logits_indices
+
+
 def set_dummy_context(
     input_batch: InputBatch,
     block_tables: "BlockTables",

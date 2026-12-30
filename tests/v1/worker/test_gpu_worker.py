@@ -471,11 +471,6 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         "memory_profiling",
         lambda *args, **kwargs: nullcontext(profile_result),
     )
-    monkeypatch.setattr(
-        gpu_worker,
-        "profile_verify_step",
-        lambda *args, **kwargs: calls.append("profile_verify_step"),
-    )
     monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(
         gpu_worker.current_platform,
@@ -491,7 +486,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
 
     available = gpu_worker.Worker.determine_available_memory(worker)
 
-    expected_calls = ["profile_run", "profile_verify_step", "reserve_dbo_workspaces"]
+    expected_calls = ["profile_run", "reserve_dbo_workspaces"]
     if estimate_enabled:
         expected_calls.append("profile_cudagraph_memory")
     assert calls == expected_calls

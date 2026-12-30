@@ -11,7 +11,6 @@ hand-builds its `SchedulerOutput`s, so it has to reserve the same blocks.
 import contextlib
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 
@@ -33,7 +32,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.worker.gpu import warmup
-from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.warmup import (
     _reserved_block_count,
     run_context_prefill_warmup,
@@ -50,33 +48,6 @@ pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
     reason="warmup synchronizes on the accelerator",
 )
-
-
-@pytest.mark.parametrize(
-    "budget,slots,counts",
-    [
-        (16, 0, [4, 4, 4]),  # Request limit.
-        (8, 0, [4, 4]),  # Token limit.
-        (11, 1, [4, 4]),  # Only a draft slot would fit.
-        (13, 1, [3, 3, 4]),  # Two more logits fit after reserving draft slots.
-    ],
-)
-def test_verify_batch_profiles_all_logits(budget, slots, counts):
-    buffers = InputBuffers(3, budget, torch.device(current_platform.device_type))
-    batch = warmup._make_verify_batch(buffers, 4, slots)
-
-    assert batch.logits_indices.tolist() == list(range(sum(counts)))
-    assert (
-        batch.cu_num_logits.tolist()
-        == batch.cu_num_logits_np.tolist()
-        == np.cumsum([0, *counts]).tolist()
-    )
-    assert batch.num_draft_tokens == sum(counts) - len(counts)
-    assert batch.num_draft_tokens_per_req.tolist() == [n - 1 for n in counts]
-    assert batch.expanded_idx_mapping.tolist() == [
-        i for i, n in enumerate(counts) for _ in range(n)
-    ]
-    assert batch.expanded_local_pos.tolist() == [j for n in counts for j in range(n)]
 
 
 def _attention_group() -> KVCacheGroup:

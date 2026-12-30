@@ -156,6 +156,7 @@ from vllm.v1.worker.gpu.input_batch import (
     prepare_pos_seq_lens,
     prepare_prefill_inputs,
     set_dummy_context,
+    set_dummy_drafts,
 )
 from vllm.v1.worker.gpu.kv_connector import (
     NO_OP_KV_CONNECTOR,
@@ -1150,6 +1151,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         assert hidden_states is not None  # Last PP rank always has hidden_states
         sample_hidden_states = hidden_states[input_batch.logits_indices]
+        if self.rejection_sampler is not None:
+            # Every token of a verify step produces logits.
+            num_logits = min(num_tokens, num_reqs * self.decode_query_len)
+            sample_hidden_states = hidden_states[:num_logits]
         return hidden_states, sample_hidden_states
 
     @torch.inference_mode()
@@ -1157,18 +1162,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.sampler is not None
         if self.model_state.dummy_sampler_run(self.sampler, hidden_states):
             return
-        num_reqs = hidden_states.shape[0]
-        logits = self.model.compute_logits(hidden_states)
+        num_logits = hidden_states.shape[0]
+        num_reqs = min(num_logits, self.max_num_reqs)
         maybe_reserve_topk_topp_workspace(
-            self.vllm_config, logits.device, logits.shape[-1]
+            self.vllm_config, self.device, self.vocab_size
         )
         dummy_input_batch = InputBatch.make_dummy(
-            num_reqs, num_reqs, self.input_buffers
+            num_reqs, num_logits, self.input_buffers
         )
+        set_dummy_drafts(dummy_input_batch)
 
         # Default pass: compiles the kernels the first real step uses (logits in
         # the model dtype, no per-request processing).
-        self.sampler(logits, dummy_input_batch)
+        self.sample(hidden_states, dummy_input_batch, None)
         if current_platform.is_cpu():
             # The CPU worker sizes the KV cache from process RSS, which would
             # keep the extra pass's buffers, and has no warmup OOM to prevent.
@@ -1179,7 +1185,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         for req_idx in range(num_reqs):
             self.sampler.add_request(req_idx, warmup_params)
         self.sampler.apply_staged_writes()
-        self.sampler(logits, dummy_input_batch)
+        self.sample(hidden_states, dummy_input_batch, None)
 
     @torch.inference_mode()
     def _dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:

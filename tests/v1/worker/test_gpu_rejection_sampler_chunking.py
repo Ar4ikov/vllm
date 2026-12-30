@@ -56,7 +56,6 @@ def _make_rejection_sampler(
     rejection_sampler = object.__new__(RejectionSampler)
     rejection_sampler.sampler = sampler
     rejection_sampler.num_speculative_steps = num_speculative_steps
-    rejection_sampler.enable_adaptive_verification = False
     rejection_sampler.synthetic_conditional_rates = None
     rejection_sampler.use_block_verification = False
     rejection_sampler.fly_window_size = 0
@@ -369,7 +368,6 @@ def test_logprob_token_ids_with_adaptive_verification():
                 ]
             )
         rejection_sampler = _make_rejection_sampler(sampler, num_speculative_steps=3)
-        rejection_sampler.enable_adaptive_verification = adaptive
         rejection_sampler._verify = MethodType(  # type: ignore[method-assign]
             _fake_verify(device, vocab_size), rejection_sampler
         )

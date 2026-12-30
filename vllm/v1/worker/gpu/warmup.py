@@ -33,7 +33,6 @@ from vllm.v1.worker.extensible_kv_cache import (
     ensure_kv_cache_blocks,
     num_committable_kv_blocks,
 )
-from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, expand_idx_mapping
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
@@ -230,72 +229,10 @@ def _fixed_draft_counts(model_runner: GPUModelRunner) -> Generator[None]:
     capture, after the warmups."""
     adaptive_verification = model_runner.adaptive_verification
     model_runner.adaptive_verification = None
-    rejection_sampler = model_runner.rejection_sampler
-    adaptive_sampling = (
-        rejection_sampler is not None and rejection_sampler.enable_adaptive_verification
-    )
-    if adaptive_sampling:
-        assert rejection_sampler is not None
-        rejection_sampler.enable_adaptive_verification = False
     try:
         yield
     finally:
         model_runner.adaptive_verification = adaptive_verification
-        if adaptive_sampling:
-            assert rejection_sampler is not None
-            rejection_sampler.enable_adaptive_verification = True
-
-
-def _make_verify_batch(
-    buffers: InputBuffers, query_len: int, draft_slots: int
-) -> InputBatch:
-    # Include a partial request when the remaining budget covers its draft slots.
-    full, remaining = divmod(buffers.max_num_tokens, query_len + draft_slots)
-    num_reqs = min(buffers.max_num_reqs, full + int(remaining > draft_slots))
-    num_tokens = min(
-        num_reqs * query_len, buffers.max_num_tokens - num_reqs * draft_slots
-    )
-    batch = InputBatch.make_dummy(num_reqs, num_tokens, buffers)
-
-    # Every scheduled token produces logits during verification.
-    batch.logits_indices = torch.arange(
-        num_tokens, dtype=torch.int32, device=buffers.device
-    )
-    batch.cu_num_logits = batch.query_start_loc
-    batch.cu_num_logits_np = batch.query_start_loc_np
-    batch.num_draft_tokens = num_tokens - num_reqs
-    batch.num_draft_tokens_per_req = batch.num_scheduled_tokens - 1
-    batch.expanded_idx_mapping, batch.expanded_local_pos = expand_idx_mapping(
-        batch.idx_mapping, num_tokens, batch.cu_num_logits, query_len
-    )
-    return batch
-
-
-def profile_verify_step(
-    model_runner: GPUModelRunner, *, randomize_inputs: bool = False
-) -> None:
-    """Sample a full batch of draft verifications, whose logits outnumber the one
-    per request that `profile_run` samples. Runs after it, with the sampling
-    params it staged."""
-    if model_runner.rejection_sampler is None or model_runner.decode_query_len == 1:
-        return
-    # A forward supplies hidden states of the LM head's input size.
-    hidden_states, _ = model_runner._dummy_run(
-        model_runner.max_num_tokens,
-        skip_attn=True,
-        is_profile=True,
-        randomize_inputs=randomize_inputs,
-        skip_eplb=True,
-    )
-    assert hidden_states is not None
-    batch = _make_verify_batch(
-        model_runner.input_buffers,
-        model_runner.decode_query_len,
-        _num_draft_slots(model_runner),
-    )
-    with _fixed_draft_counts(model_runner):
-        model_runner.sample(hidden_states[:1].expand(batch.num_tokens, -1), batch, None)
-    torch.accelerator.synchronize()
 
 
 def _pack_prefill_lens(num_tokens: int, num_prompts: int, max_len: int) -> list[int]:
