@@ -34,7 +34,6 @@ from vllm.v1.worker.extensible_kv_cache import (
     num_committable_kv_blocks,
 )
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-from vllm.v1.worker.gpu.spec_decode.adaptive_verification import fixed_draft_counts
 
 logger = init_logger(__name__)
 
@@ -222,6 +221,18 @@ class _WarmupBlockIds:
             assert self._num_allocated[pool_id] < self._capacities[pool_id]
             block_ids.append(array("i", range(1 + start, 1 + start + num_blocks)))
         return tuple(block_ids)
+
+
+@contextmanager
+def _fixed_draft_counts(model_runner: GPUModelRunner) -> Generator[None]:
+    """Verify fixed draft counts: adaptive costs are calibrated during
+    capture, after the warmups."""
+    adaptive_verification = model_runner.adaptive_verification
+    model_runner.adaptive_verification = None
+    try:
+        yield
+    finally:
+        model_runner.adaptive_verification = adaptive_verification
 
 
 def _pack_prefill_lens(num_tokens: int, num_prompts: int, max_len: int) -> list[int]:
@@ -451,7 +462,9 @@ def run_mixed_prefill_decode_warmup(
     cleanup_output.finished_req_ids = {*decode_req_ids, *prefill_req_ids}
 
     context = mixed_step_context or nullcontext()
-    fixed_drafts = fixed_draft_counts(model_runner) if num_spec_steps else nullcontext()
+    fixed_drafts = (
+        _fixed_draft_counts(model_runner) if num_spec_steps else nullcontext()
+    )
     model_runner.kv_connector.set_disabled(True)
     try:
         with fixed_drafts:
@@ -650,7 +663,7 @@ def warmup_kernels(
     We must call the provided worker's execute_model for pipeline parallel
     coordination.
     """
-    with fixed_draft_counts(model_runner):
+    with _fixed_draft_counts(model_runner):
         _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
         # All PP ranks must run the same forwards to match sends and receives.
         if model_runner.speculative_config is not None:

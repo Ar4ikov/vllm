@@ -19,6 +19,7 @@ from vllm.v1.worker.gpu.input_batch import (
     InputBuffers,
     get_num_sampled_and_rejected,
     set_dummy_context,
+    set_dummy_drafts,
 )
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
@@ -44,6 +45,16 @@ def test_dummy_profile_context_preserves_padded_rows():
     assert batch.seq_lens_cpu_upper_bound.tolist() == [19, 19, 0, 0, 0, 0, 0, 0]
     assert batch.positions.tolist() == [16, 17, 18, 16, 17, 18, 0, 0]
     assert tables[0][batch.num_reqs :].eq(0).all()
+
+
+def test_dummy_drafts_produce_logits_for_every_token():
+    batch = InputBatch.make_dummy(3, 8, InputBuffers(3, 8, torch.device(DEVICE)))
+    set_dummy_drafts(batch)
+    assert batch.logits_indices.tolist() == list(range(8))
+    assert batch.cu_num_logits.tolist() == batch.cu_num_logits_np.tolist()
+    assert batch.expanded_idx_mapping.tolist() == [0, 0, 1, 1, 1, 2, 2, 2]
+    assert batch.expanded_local_pos.tolist() == [0, 1, 0, 1, 2, 0, 1, 2]
+    assert batch.num_draft_tokens == batch.num_draft_tokens_per_req.sum() == 5
 
 
 @pytest.mark.parametrize("physical_tokens,query_len", [(4, 4), (8, 3)])
@@ -159,27 +170,6 @@ def test_make_dummy_distributes_remainder(num_reqs: int, num_tokens: int):
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Requires CUDA/ROCm top-k."
 )
-def test_make_dummy_spec_decode_logits():
-    """num_logits_per_req > 1 gives the verify shape: each request's last
-    num_logits_per_req tokens produce logits, mapped back to the request."""
-    num_reqs, num_tokens, per_req = 3, 13, 4
-    buffers = InputBuffers(
-        max_num_reqs=num_reqs, max_num_tokens=num_tokens, device=torch.device(DEVICE)
-    )
-    batch = InputBatch.make_dummy(
-        num_reqs, num_tokens, buffers, num_logits_per_req=per_req
-    )
-
-    # Requests get 4, 4 and 5 tokens.
-    assert batch.logits_indices.tolist() == [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12]
-    assert batch.cu_num_logits_np.tolist() == [0, 4, 8, 12]
-    assert batch.cu_num_logits.tolist() == [0, 4, 8, 12]
-    assert batch.expanded_idx_mapping.tolist() == [0] * 4 + [1] * 4 + [2] * 4
-    assert batch.expanded_local_pos.tolist() == [0, 1, 2, 3] * 3
-    assert batch.num_draft_tokens == 9
-    assert batch.num_draft_tokens_per_req.tolist() == [3, 3, 3]
-
-
 @pytest.mark.parametrize("is_padding", [True, False])
 def test_make_dummy_padding_controls_moe_routing(monkeypatch, is_padding: bool):
     """Dummy tokens marked as padding are dropped by the MoE router (top-k id

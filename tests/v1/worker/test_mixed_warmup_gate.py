@@ -139,11 +139,9 @@ def test_mixed_warmup_skips_when_drafting_slots_exhaust_budget():
 def test_kernel_warmup_restores_uncalibrated_adaptive_manager(monkeypatch, fail_warmup):
     """Startup must warm fixed drafts before calibration and retain its manager."""
     manager = SimpleNamespace(cost_tables=None)
-    rejection_sampler = SimpleNamespace(enable_adaptive_verification=True)
     runner = SimpleNamespace(
         adaptive_verification=manager,
         speculator=None,
-        rejection_sampler=rejection_sampler,
         speculative_config=SimpleNamespace(),
     )
     budget_warmups = []
@@ -153,7 +151,6 @@ def test_kernel_warmup_restores_uncalibrated_adaptive_manager(monkeypatch, fail_
 
     def run_steps(model_runner, execute, sample, greedy=False):
         assert model_runner.adaptive_verification is None
-        assert not model_runner.rejection_sampler.enable_adaptive_verification
         if fail_warmup:
             raise RuntimeError("warmup failed")
 
@@ -165,7 +162,6 @@ def test_kernel_warmup_restores_uncalibrated_adaptive_manager(monkeypatch, fail_
         warmup.warmup_kernels(runner, _fail, _fail)
     assert runner.adaptive_verification is manager
     assert manager.cost_tables is None
-    assert rejection_sampler.enable_adaptive_verification
     # The budget kernel is warmed once, after the manager is restored.
     assert budget_warmups == ([] if fail_warmup else [manager])
 
@@ -186,9 +182,7 @@ def test_kernel_warmup_runs_same_rounds_on_every_pp_stage(monkeypatch, speculati
             speculator=None,
             speculative_config=SimpleNamespace() if speculative else None,
             rejection_sampler=(
-                SimpleNamespace(enable_adaptive_verification=False)
-                if is_last_pp_rank and speculative
-                else None
+                SimpleNamespace() if is_last_pp_rank and speculative else None
             ),
         )
         warmup.warmup_kernels(runner, _fail, _fail)
